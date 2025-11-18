@@ -1,0 +1,1177 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Mapa histórico interactivo — con búsqueda en PDF/DOCX e iconos por tipo</title>
+
+<!-- Tailwind CSS (CDN) -->
+<script src="https://cdn.tailwindcss.com"></script>
+
+<!-- Leaflet (CDN) -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<!-- PDF.js (render y extracción básica de texto) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+<script>
+  // Configuración del worker de PDF.js
+  if (window['pdfjsLib']) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js";
+  }
+</script>
+
+<!-- Mammoth (DOCX -> HTML) -->
+<script src="https://unpkg.com/mammoth/mammoth.browser.min.js"></script>
+<!-- exifr (EXIF para imágenes incl. HEIC) -->
+<script src="https://unpkg.com/exifr/dist/exifr.umd.js"></script>
+
+<!-- MediaInfo.js (metadatos de vídeo QuickTime/MP4) -->
+<script src="https://cdn.jsdelivr.net/npm/mediainfo.js/dist/mediainfo.min.js"></script>
+
+<style>
+  :root{ --drawer-w: 460px; }
+  html, body { height: 100%; }
+  body { overflow: hidden; }
+
+  /* MAPA */
+  #map { position: fixed; inset: 0; right: 0; height: 100vh; width: auto; transition: right .3s ease; }
+  body.drawer-open #map { right: var(--drawer-w); }
+  .leaflet-top { top: 64px; } /* despeja topbar */
+
+  /* Topbar */
+  .glass { backdrop-filter: blur(8px); background: rgba(255,255,255,.72); }
+
+  /* Drawers */
+  .drawer {
+    position: fixed; top: 0; right: 0; height: 100vh; width: var(--drawer-w);
+    background: #fff; box-shadow: -8px 0 24px rgba(15,23,42,.15);
+    transform: translateX(100%); transition: transform .3s ease;
+    display: flex; flex-direction: column; overflow-y: auto; z-index: 600;
+  }
+  .drawer.open { transform: translateX(0); }
+
+  /* Backdrop (solo para algunos drawers) */
+  #drawerBackdrop { display: none; }
+  body.backdrop-on #drawerBackdrop { display: block; }
+  #drawerBackdrop { position: fixed; inset: 0; z-index: 590; background: rgba(0,0,0,.25); }
+
+  /* En móvil, el drawer puede cubrir toda la pantalla; aún así dejamos mapa detrás */
+  @media (max-width: 640px) {
+    :root { --drawer-w: 100vw; }
+    body.drawer-open #map { right: 0; }
+  }
+
+  /* Modal multimedia */
+  .modal { position: fixed; inset: 0; display: none; z-index: 700; align-items: center; justify-content: center; padding: 1rem; }
+  .modal.open { display: flex; }
+  .modal-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.55); }
+  .modal-card { position: relative; background: #000; border-radius: .75rem; width: min(96vw, 1100px); max-height: 92vh; display: flex; flex-direction: column; box-shadow: 0 20px 60px rgba(0,0,0,.4); }
+  .modal-header { display: flex; align-items: center; justify-content: space-between; padding: .5rem .75rem; color: #fff; background: rgba(255,255,255,.06); }
+  .modal-content { display: flex; justify-content: center; align-items: center; padding: .5rem; overflow: auto; }
+  .modal video, .modal img, .modal embed, .modal iframe { width: 100%; height: 80vh; border-radius: .5rem; background: #111; }
+  .docx-html { background: #fff; color: #111; border-radius: .5rem; padding: 1rem; width: 100%; max-height: 80vh; overflow: auto; }
+</style>
+</head>
+<body class="antialiased text-slate-800">
+
+  <!-- MAPA -->
+  <div id="map" aria-label="Mapa histórico"></div>
+
+  <!-- BACKDROP global (solo se activa para Filtros y Datos) -->
+  <div id="drawerBackdrop"></div>
+
+  <!-- TOP BAR -->
+  <header class="glass fixed top-0 left-0 right-0 z-[650] border-b">
+    <div class="mx-auto max-w-7xl px-3 py-3 flex items-center gap-2">
+      <div class="flex items-center gap-2 font-semibold">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6 text-blue-600" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.25a.75.75 0 01.75.75v6.69l5.28 5.28a.75.75 0 11-1.06 1.06l-5.5-5.5A.75.75 0 0111.25 10V3a.75.75 0 01.75-.75z"/><path d="M3 12a9 9 0 1118 0 9 9 0 01-18 0zm9-7.5A7.5 7.5 0 104.5 12 7.5 7.5 0 0012 4.5z"/></svg>
+        <span class="hidden sm:block">Mapa histórico interactivo</span>
+      </div>
+
+      <div class="ml-auto flex items-center gap-2">
+        <button id="btnUploadOpen" class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 bg-white hover:bg-slate-50 shadow-sm">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-blue-600" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.75a.75.75 0 01.75.75v8.69l2.22-2.22a.75.75 0 111.06 1.06l-3.5 3.5a.75.75 0 01-1.06 0l-3.5-3.5a.75.75 0 111.06-1.06l2.22 2.22V4.5A.75.75 0 0112 3.75z"/><path d="M5.25 15.75A2.25 2.25 0 017.5 13.5h9a2.25 2.25 0 012.25 2.25v2.25A2.25 2.25 0 0116.5 20.25h-9A2.25 2.25 0 015.25 18v-2.25z"/></svg>
+          <span class="hidden sm:inline">Subir</span>
+        </button>
+
+        <button id="btnFilterOpen" class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 bg-white hover:bg-slate-50 shadow-sm">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-emerald-600" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M3 4.5A1.5 1.5 0 014.5 3h15a1.5 1.5 0 011.2 2.4l-6.3 8.4a1.5 1.5 0 00-.3.9V20a1 1 0 01-1.45.9l-3-1.5A1 1 0 019 18.5v-3.3a1.5 1.5 0 00-.3-.9L2.3 5.4A1.5 1.5 0 013 4.5z" clip-rule="evenodd"/></svg>
+          <span class="hidden sm:inline">Filtrar</span>
+        </button>
+
+        <button id="btnDataOpen" class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 bg-white hover:bg-slate-50 shadow-sm">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 text-purple-600" viewBox="0 0 24 24" fill="currentColor"><path d="M4.5 5.25A2.25 2.25 0 016.75 3h10.5A2.25 2.25 0 0119.5 5.25v13.5A2.25 2.25 0 0117.25 21H6.75A2.25 2.25 0 014.5 18.75V5.25zM7.5 6h9v3h-9V6zM7.5 10.5h9v.75a.75.75 0 01-.75.75h-7.5a.75.75 0 01-.75-.75v-.75zM7.5 13.5h9V18h-9v-4.5z"/></svg>
+          <span class="hidden sm:inline">Datos</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Contador -->
+  <div class="fixed left-3 bottom-3 z-[650]">
+    <div class="rounded-full bg-white/90 border shadow px-3 py-2 text-sm">
+      <span id="countDocs" class="font-semibold">0</span> elementos
+    </div>
+  </div>
+
+  <!-- Drawer: SUBIR (sin backdrop, para poder clicar el mapa) -->
+  <aside id="drawerUpload" class="drawer" aria-label="Subir documentos">
+    <div class="flex items-center justify-between p-4 border-b sticky top-0 bg-white">
+      <h2 class="text-lg font-semibold">Subir documentos</h2>
+      <button data-close="#drawerUpload" class="rounded-full p-2 hover:bg-slate-100" aria-label="Cerrar">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M5.47 5.47a.75.75 0 011.06 0L12 10.94l5.47-5.47a.75.75 0 111.06 1.06L13.06 12l5.47 5.47a.75.75 0 11-1.06 1.06L12 13.06l-5.47 5.47a.75.75 0 11-1.06-1.06L10.94 12 5.47 6.53a.75.75 0 010-1.06z" clip-rule="evenodd"/></svg>
+      </button>
+    </div>
+    <div class="p-4 space-y-4">
+      <p class="text-sm text-slate-600">1) Haz clic en el mapa para fijar la ubicación (verás un punto azul). 2) Elige archivos y completa los campos. 3) Pulsa <b>Subir</b>.</p>
+
+      <div class="space-y-2">
+        <label class="font-medium">Archivo(s):</label>
+        <input id="fileInput" type="file" multiple class="w-full"/>
+        <p class="text-xs text-slate-500">Imágenes, vídeos o documentos (PDF/DOCX incluido). Se almacenan localmente (IndexedDB).</p>
+      </div>
+      <!-- (Opcional) zona drag & drop -->
+<div id="dropZone" class="rounded-md border border-dashed p-3 text-sm text-slate-600">
+  Arrastra aquí fotos o vídeos para añadirlos a la lista.
+</div>
+
+<div class="space-y-3 pt-2">
+  <label class="font-medium">Geolocalización automática</label>
+  <div class="flex flex-col gap-2">
+    <label class="inline-flex items-center gap-2">
+      <input id="autoGPS" type="checkbox" class="scale-110" checked>
+      <span>Usar la ubicación almacenada en cada archivo (EXIF/QuickTime) si existe</span>
+    </label>
+    <div class="flex items-center gap-2">
+      <span class="text-sm text-slate-600">Si un archivo no tiene GPS:</span>
+      <select id="gpsFallback" class="border rounded-md p-2">
+        <option value="map">Usar el punto del mapa (si existe)</option>
+        <option value="skip">Rechazar ese archivo</option>
+      </select>
+    </div>
+  </div>
+</div>
+
+<div class="space-y-3">
+  <label class="font-medium">Fecha de captura</label>
+  <label class="inline-flex items-center gap-2">
+    <input id="autoDate" type="checkbox" class="scale-110" checked>
+    <span>Usar la fecha de captura para fijar “Año” (unidad temporal = Año)</span>
+  </label>
+</div>
+
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div class="space-y-2">
+          <label class="font-medium">Usuario</label>
+          <input id="usuario" type="text" class="border rounded-md p-2 w-full" placeholder="Tu nombre"/>
+        </div>
+        <div class="space-y-2">
+          <label class="font-medium">Palabras clave</label>
+          <input id="keywords" type="text" class="border rounded-md p-2 w-full" placeholder="volcán, castro romano"/>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div class="space-y-2">
+          <label class="font-medium">Unidad temporal</label>
+          <select id="unidadTemporal" class="border rounded-md p-2 w-full">
+            <option value="anio">Año</option>
+            <option value="siglo">Siglo</option>
+            <option value="milenio">Milenio</option>
+            <option value="era">Era geológica</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="grupoNumerico" class="space-y-3">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div class="space-y-1">
+            <label class="text-sm font-medium">Inicio</label>
+            <input id="valorInicio" type="number" class="border rounded-md p-2 w-full" placeholder="p. ej. 250"/>
+            <select id="acdcInicio" class="border rounded-md p-2 w-full">
+              <option value="AC">a. C.</option>
+              <option value="DC" selected>d. C.</option>
+            </select>
+          </div>
+          <div class="space-y-1">
+            <label class="text-sm font-medium">Fin</label>
+            <input id="valorFin" type="number" class="border rounded-md p-2 w-full" placeholder="p. ej. 200"/>
+            <select id="acdcFin" class="border rounded-md p-2 w-full">
+              <option value="AC">a. C.</option>
+              <option value="DC" selected>d. C.</option>
+            </select>
+          </div>
+        </div>
+        <p class="text-xs text-slate-500">Para “Año” usa el año exacto. Para “Siglo”, números romanos o arábigos (5 → siglo V). Para “Milenio” usa 1, 2, 3…</p>
+      </div>
+
+      <div id="grupoEra" class="hidden space-y-2">
+        <label class="font-medium">Era geológica</label>
+        <select id="eraSelect" class="border rounded-md p-2 w-full"></select>
+      </div>
+
+      <div class="pt-2">
+        <button id="btnSubir" class="w-full sm:w-auto inline-flex items-center gap-2 bg-blue-600 text-white px-4 py-2 rounded-lg hover:bg-blue-700 shadow">
+          <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3.75a.75.75 0 01.75.75v8.69l2.22-2.22a.75.75 0 111.06 1.06l-3.5 3.5a.75.75 0 01-1.06 0l-3.5-3.5a.75.75 0 111.06-1.06l2.22 2.22V4.5A.75.75 0 0112 3.75z"/><path d="M5.25 15.75A2.25 2.25 0 017.5 13.5h9a2.25 2.25 0 012.25 2.25v2.25A2.25 2.25 0 0116.5 20.25h-9A2.25 2.25 0 015.25 18v-2.25z"/></svg>
+          Subir
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Drawer: FILTRO (usa backdrop) -->
+  <aside id="drawerFilter" class="drawer" aria-label="Filtros">
+    <div class="flex items-center justify-between p-4 border-b sticky top-0 bg-white">
+      <h2 class="text-lg font-semibold">Filtro</h2>
+      <button data-close="#drawerFilter" class="rounded-full p-2 hover:bg-slate-100" aria-label="Cerrar">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M5.47 5.47a.75.75 0 011.06 0L12 10.94l5.47-5.47a.75.75 0 111.06 1.06L13.06 12l5.47 5.47a.75.75 0 11-1.06 1.06L12 13.06l-5.47 5.47a.75.75 0 11-1.06-1.06L10.94 12 5.47 6.53a.75.75 0 010-1.06z" clip-rule="evenodd"/></svg>
+      </button>
+    </div>
+    <div class="p-4 space-y-4">
+
+      <!-- NUEVO: Filtro por tipo -->
+      <div class="space-y-2">
+        <label class="font-medium">Tipo de archivo</label>
+        <select id="filterTipo" class="border rounded-md p-2 w-full">
+          <option value="todos" selected>Todos</option>
+          <option value="documento">Documentos</option>
+          <option value="imagen">Imágenes</option>
+          <option value="video">Videos</option>
+        </select>
+      </div>
+
+      <div class="space-y-2">
+        <label class="font-medium">Unidad temporal</label>
+        <select id="filtroUnidad" class="border rounded-md p-2 w-full">
+          <option value="anio" selected>Años</option>
+          <option value="siglo">Siglos</option>
+          <option value="milenio">Milenios</option>
+          <option value="era">Eras geológicas</option>
+        </select>
+      </div>
+
+      <div class="space-y-2">
+        <label class="font-medium">Desde</label>
+        <input id="sliderDesde" type="range" class="w-full"/>
+        <div class="text-sm text-slate-700" id="valorDesde"></div>
+      </div>
+
+      <div class="space-y-2">
+        <label class="font-medium">Hasta</label>
+        <input id="sliderHasta" type="range" class="w-full"/>
+        <div class="text-sm text-slate-700" id="valorHasta"></div>
+      </div>
+
+      <div class="space-y-2">
+        <label class="font-medium">Filtrar por palabras</label>
+        <input id="searchInput" type="text" class="border rounded-md p-2 w-full" placeholder="Buscar en títulos, palabras clave y contenido (PDF/DOCX incluido)"/>
+      </div>
+
+      <div class="space-y-2">
+        <label class="font-medium">Filtrar por usuario</label>
+        <input id="userInput" type="text" class="border rounded-md p-2 w-full" placeholder="Escribe un usuario o elige" list="userList"/>
+        <datalist id="userList"></datalist>
+      </div>
+
+      <div class="pt-2 flex items-center gap-2">
+        <button data-close="#drawerFilter" class="inline-flex items-center gap-2 border px-4 py-2 rounded-lg hover:bg-slate-50">Aplicar y cerrar</button>
+        <button id="btnClearFilters" class="inline-flex items-center gap-2 text-slate-600 px-3 py-2 hover:text-slate-800">Limpiar filtros</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Drawer: DATOS (usa backdrop) -->
+  <aside id="drawerData" class="drawer" aria-label="Datos">
+    <div class="flex items-center justify-between p-4 border-b sticky top-0 bg-white">
+      <h2 class="text-lg font-semibold">Datos: exportar / importar</h2>
+      <button data-close="#drawerData" class="rounded-full p-2 hover:bg-slate-100" aria-label="Cerrar">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path fill-rule="evenodd" d="M5.47 5.47a.75.75 0 011.06 0L12 10.94l5.47-5.47a.75.75 0 111.06 1.06L13.06 12l5.47 5.47a.75.75 0 11-1.06 1.06L12 13.06l-5.47 5.47a.75.75 0 11-1.06-1.06L10.94 12 5.47 6.53a.75.75 0 010-1.06z" clip-rule="evenodd"/></svg>
+      </button>
+    </div>
+    <div class="p-4 space-y-6">
+        
+      <div class="space-y-3">
+        <h3 class="font-semibold">Exportar</h3>
+        <p class="text-sm text-slate-600">Genera un archivo <code>.json</code> con todos los metadatos y los archivos (codificados).</p>
+        <button id="btnExport" class="inline-flex items-center gap-2 bg-purple-600 text-white px-4 py-2 rounded-lg hover:bg-purple-700 shadow">Exportar todo a JSON</button>
+      </div>
+      <div class="space-y-3">
+        <h3 class="font-semibold">Importar</h3>
+        <p class="text-sm text-slate-600">Selecciona un archivo exportado anteriormente.</p>
+        <input type="file" id="fileImport" accept="application/json" class="w-full"/>
+        <button id="btnImport" class="inline-flex items-center gap-2 border px-4 py-2 rounded-lg hover:bg-slate-50">Importar ahora</button>
+      </div>
+            <!-- NUEVO: Borrar todo -->
+      <div class="space-y-3">
+        <h3 class="font-semibold text-red-600">Eliminar todos los datos</h3>
+        <p class="text-sm text-slate-600">
+          Esto borrará <b>todos</b> los documentos y metadatos guardados en este navegador (IndexedDB + localStorage).
+          Es irreversible.
+        </p>
+
+        <label class="block text-sm">
+          Escribe <b>BORRAR</b> para confirmar:
+          <input id="confirmDeleteAll" type="text" class="mt-1 border rounded-md p-2 w-full" placeholder="BORRAR"/>
+        </label>
+
+        <button id="btnDeleteAll"
+          class="inline-flex items-center gap-2 bg-red-600 text-white px-4 py-2 rounded-lg hover:bg-red-700 shadow">
+          Eliminar todo
+        </button>
+      </div>
+
+      <div class="text-xs text-slate-500">Puedes cerrar este panel en cualquier momento tocando fuera, usando “Esc” o el botón “Cerrar”.</div>
+      <div class="pt-2">
+        <button data-close="#drawerData" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg border hover:bg-slate-50">Cerrar</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Modal multimedia / documentos -->
+  <div id="mediaModal" class="modal">
+    <div class="modal-backdrop" data-close="#mediaModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div id="mediaTitle" class="truncate pr-2"></div>
+        <button class="rounded-full p-1.5 hover:bg-white/20 text-white" data-close="#mediaModal" aria-label="Cerrar">✕</button>
+      </div>
+      <div class="modal-content">
+        <div id="mediaContainer" class="w-full"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  /* ====== IndexedDB para blobs ====== */
+  const DB_NAME = 'docs_files_db_v2'; // bump versión
+  const STORE = 'files';
+  let db = null;
+  function openDB(){ return new Promise((res,rej)=>{ const r=indexedDB.open(DB_NAME,1); r.onupgradeneeded=e=>{const db=e.target.result; if(!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);}; r.onsuccess=()=>{db=r.result; res();}; r.onerror=()=>rej(r.error); });}
+  function idbPut(key, blob){ return new Promise((res,rej)=>{ const tx=db.transaction(STORE,'readwrite'); tx.objectStore(STORE).put(blob,key); tx.oncomplete=()=>res(); tx.onerror=()=>rej(tx.error); });}
+  function idbGet(key){ return new Promise((res,rej)=>{ const tx=db.transaction(STORE,'readonly'); const req=tx.objectStore(STORE).get(key); req.onsuccess=()=>res(req.result||null); req.onerror=()=>rej(req.error); });}
+  function idbDelete(key){ return new Promise((res,rej)=>{ const tx=db.transaction(STORE,'readwrite'); const req=tx.objectStore(STORE).delete(key); req.onsuccess=()=>res(); req.onerror=()=>rej(req.error); });}
+
+  /* ====== Estado ====== */
+  const META_KEY = 'docs_meta_v2';
+  const documentos = [];
+  let markers = [];
+  let puntoTemporal = null;
+  let pinSeleccion = null;
+  const countDocs = document.getElementById('countDocs');
+
+  /* ====== Mapa ====== */
+  const map = L.map('map', { zoomControl: true }).setView([40.4168, -3.7038], 5);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors', maxZoom: 19 }).addTo(map);
+
+  /* ====== Iconos por tipo ====== */
+  const svgIcon = (svg, color='#2563eb') => {
+    const html = encodeURIComponent(svg.replaceAll('{COLOR}', color));
+    return L.icon({
+      iconUrl: `data:image/svg+xml;charset=UTF-8,${html}`,
+      iconSize: [28, 28],
+      iconAnchor: [14, 28],
+      popupAnchor: [0, -26],
+      className: 'shadow'
+    });
+  };
+  const ICON_IMAGE = svgIcon(`<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 24 24' fill='{COLOR}'><path d='M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm3 6a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm12 9-5.5-7-3.5 4.5-2.5-3L4 18h16z'/></svg>`, '#0ea5e9');
+  const ICON_VIDEO = svgIcon(`<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 24 24' fill='{COLOR}'><path d='M3 5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2.382l3.553 2.13A1 1 0 0 0 22 15.882V8.118a1 1 0 0 0-1.447-.868L17 9.382V7a2 2 0 0 0-2-2H3z'/></svg>`, '#f59e0b');
+  const ICON_DOC   = svgIcon(`<svg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 24 24' fill='{COLOR}'><path d='M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V9l-5-5H6z'/><path d='M14 3.5V9h5.5'/></svg>`, '#10b981');
+
+  /* ====== Eras ====== */
+  const ERAS = [
+    { id:'hadico', nombre:'Hádico' },
+    { id:'arcaico', nombre:'Arcaico' },
+    { id:'proterozoico', nombre:'Proterozoico' },
+    { id:'paleozoico', nombre:'Paleozoico' },
+    { id:'mesozoico', nombre:'Mesozoico' },
+    { id:'cenozoico', nombre:'Cenozoico' }
+  ];
+
+  const eraSelect = document.getElementById('eraSelect');
+  ERAS.forEach((e, i) => { const opt=document.createElement('option'); opt.value=e.id; opt.textContent=`${i+1}. ${e.nombre}`; eraSelect.appendChild(opt); });
+
+  /* ====== UI refs ====== */
+  const drawerUpload = document.getElementById('drawerUpload');
+  const drawerFilter = document.getElementById('drawerFilter');
+  const drawerData   = document.getElementById('drawerData');
+  const drawerBackdrop = document.getElementById('drawerBackdrop');
+
+  const unidadTemporal = document.getElementById('unidadTemporal');
+  const grupoNumerico = document.getElementById('grupoNumerico');
+  const grupoEra = document.getElementById('grupoEra');
+
+  const filtroUnidad = document.getElementById('filtroUnidad');
+  const filterTipo   = document.getElementById('filterTipo');
+  const sliderDesde = document.getElementById('sliderDesde');
+  const sliderHasta = document.getElementById('sliderHasta');
+  const valorDesde = document.getElementById('valorDesde');
+  const valorHasta = document.getElementById('valorHasta');
+  const searchInput = document.getElementById('searchInput');
+  const userInput   = document.getElementById('userInput');
+  const userList    = document.getElementById('userList');
+
+  function refreshUserList(){
+    const uniqueUsers = [...new Set(documentos.map(d => (d.usuario || 'Anónimo')).filter(Boolean))].sort();
+    userList.innerHTML = '';
+    uniqueUsers.forEach(u => { const opt=document.createElement('option'); opt.value=u; userList.appendChild(opt); });
+  }
+
+  /* ====== Helpers tiempo ====== */
+  const signYear = (val, acdc) => { const n = Math.abs(parseInt(val, 10)); return (acdc === 'AC') ? -n : n; };
+  function rangoEnAnios(unidad, vInicio, acdcInicio, vFin, acdcFin){
+    if (unidad==='anio'){ const a=signYear(vInicio,acdcInicio); const b=vFin?signYear(vFin,acdcFin):a; return [Math.min(a,b), Math.max(a,b)]; }
+    if (unidad==='siglo'){ const seg=(n,era)=>{ n=Math.abs(parseInt(n,10)); return (era==='DC')?[ (n-1)*100+1, n*100 ]:[ -(n*100), -((n-1)*100+1) ]; };
+      const [s1,e1]=seg(vInicio,acdcInicio), [s2,e2]=vFin?seg(vFin,acdcFin):seg(vInicio,acdcInicio);
+      return [Math.min(s1,e1,s2,e2), Math.max(s1,e1,s2,e2)];
+    }
+    if (unidad==='milenio'){ const seg=(m,era)=>{ m=Math.abs(parseInt(m,10)); return (era==='DC')?[ (m-1)*1000+1, m*1000 ]:[ -(m*1000), -((m-1)*1000+1) ]; };
+      const [s1,e1]=seg(vInicio,acdcInicio), [s2,e2]=vFin?seg(vFin,acdcFin):seg(vInicio,acdcInicio);
+      return [Math.min(s1,e1,s2,e2), Math.max(s1,e1,s2,e2)];
+    }
+    return null;
+  }
+  function setSliderAttrs(min,max,step=1){ sliderDesde.min=min; sliderDesde.max=max; sliderDesde.step=step; sliderHasta.min=min; sliderHasta.max=max; sliderHasta.step=step; sliderDesde.value=min; sliderHasta.value=max; }
+  function formatYearLabel(y){ y=parseInt(y,10); return (y<0)?`${Math.abs(y)} a. C.`:`${y} d. C.`; }
+  function formatSigloLabel(s){ s=parseInt(s,10); const abs=Math.abs(s); const suf=(s<0)?' a. C.':' d. C.'; return `Siglo ${abs}${suf}`; }
+  function formatMilenioLabel(m){ m=parseInt(m,10); const abs=Math.abs(m); const suf=(m<0)?' a. C.':' d. C.'; return `Milenio ${abs}${suf}`; }
+
+  function configurarSlidersPorUnidad(){
+    const u=filtroUnidad.value;
+    if (u==='anio'){ setSliderAttrs(-5000, new Date().getFullYear()+1, 1); valorDesde.textContent=formatYearLabel(sliderDesde.value); valorHasta.textContent=formatYearLabel(sliderHasta.value); }
+    else if (u==='siglo'){ setSliderAttrs(-30, 21, 1); valorDesde.textContent=formatSigloLabel(sliderDesde.value); valorHasta.textContent=formatSigloLabel(sliderHasta.value); }
+    else if (u==='milenio'){ setSliderAttrs(-300, 3, 1); valorDesde.textContent=formatMilenioLabel(sliderDesde.value); valorHasta.textContent=formatMilenioLabel(sliderHasta.value); }
+    else { setSliderAttrs(0, ERAS.length-1, 1); valorDesde.textContent=ERAS[sliderDesde.value].nombre; valorHasta.textContent=ERAS[sliderHasta.value].nombre; }
+    applyFilterAndRender();
+  }
+
+  /* ====== Búsqueda (incluye texto extraído de PDF/DOCX) ====== */
+  function matchesSearch(doc, q){
+    if(!q) return true;
+    const s=q.toLowerCase();
+    return (doc.nombre||'').toLowerCase().includes(s)
+        || (doc.keywords||[]).join(' ').toLowerCase().includes(s)
+        || (doc.textContent||'').toLowerCase().includes(s);
+  }
+  function matchesUser(doc, u){ if(!u) return true; return (doc.usuario||'Anónimo').toLowerCase().includes(u.toLowerCase()); }
+  function matchesTipo(doc, t){
+    if(!t || t==='todos') return true;
+    return (doc.tipo===t);
+  }
+
+  /* ====== Detección de tipo ====== */
+  function tipoDeArchivo(mime, name=''){
+    const n = (name||'').toLowerCase();
+    if ((mime||'').startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|tif|tiff)$/i.test(n)) return 'imagen';
+    if ((mime||'').startsWith('video/') || /\.(mp4|webm|ogg|mov|m4v)$/i.test(n)) return 'video';
+    return 'documento';
+  }
+
+  /* ====== Extracción de texto ====== */
+  // ====== MediaInfo (vídeo) ======
+const MEDIAINFO_BASE = 'https://cdn.jsdelivr.net/npm/mediainfo.js/dist/';
+let __mediaInfoInstance = null;
+async function getMediaInfoInstance(){
+  if (!__mediaInfoInstance){
+    __mediaInfoInstance = await MediaInfo({
+      format: 'object',
+      locateFile: (path) => MEDIAINFO_BASE + path
+    });
+  }
+  return __mediaInfoInstance;
+}
+
+/** Intenta extraer {lat,lng,fecha} de una imagen o vídeo */
+async function extraerGeoYFechaArchivo(file){
+  let lat=null, lng=null, fecha=null;
+  const mime = (file.type||'').toLowerCase();
+  const name = (file.name||'').toLowerCase();
+
+  const isImage = mime.startsWith('image/') || /\.(jpe?g|tiff?|webp|heic|heif|png)$/i.test(name);
+  const isVideo = mime.startsWith('video/') || /\.(mov|mp4|m4v)$/i.test(name);
+
+  if (isImage){
+    try{
+      const exif = await exifr.parse(file, { gps:true, exif:true, xmp:true, tiff:true });
+      if (exif){
+        if (typeof exif.latitude === 'number' && typeof exif.longitude === 'number'){
+          lat = exif.latitude; lng = exif.longitude;
+        }
+        fecha = exif.DateTimeOriginal || exif.CreateDate || exif.ModifyDate || null;
+      }
+    }catch(err){ console.warn('EXIFR error:', err); }
+  } else if (isVideo){
+    try{
+      const mi = await getMediaInfoInstance();
+      const res = await mi.analyzeData(
+        () => file.size,
+        (chunkSize, offset) => file.slice(offset, offset + chunkSize).arrayBuffer()
+      );
+      const tracks = res?.media?.track || [];
+      const general = tracks.find(t => t['@type']==='General') || {};
+
+      const iso6709 = general['com.apple.quicktime.location.ISO6709'] || general['location'] || general['com.apple.quicktime.location'];
+      if (iso6709){
+        const m = /([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?/.exec(iso6709);
+        if (m){ lat = parseFloat(m[1]); lng = parseFloat(m[2]); }
+      }
+      const dateStr = general['Encoded_Date'] || general['Tagged_Date'] || general['File_Created_Date'] || general['com.apple.quicktime.creationdate'] || general['Recorded_Date'];
+      if (dateStr){
+        const d = new Date(dateStr);
+        if (!isNaN(+d)) fecha = d;
+      }
+    }catch(err){ console.warn('MediaInfo error:', err); }
+  }
+
+  if (!fecha && file.lastModified){ const d=new Date(file.lastModified); if (!isNaN(+d)) fecha=d; }
+  return { lat, lng, fecha };
+}
+
+  async function extraerTextoDePDF(blob){
+    try{
+      const arrayBuffer = await blob.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      let fullText = '';
+      for (let i=1; i<=pdf.numPages; i++){
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        const strings = content.items.map(it => it.str).filter(Boolean);
+        fullText += strings.join(' ') + '\n';
+      }
+      return fullText.slice(0, 300000); // límite razonable
+    }catch(e){ console.warn('Error extrayendo PDF:', e); return ''; }
+  }
+
+  async function extraerHtmlDeDocx(blob){
+    try{
+      const arrayBuffer = await blob.arrayBuffer();
+      const result = await window.mammoth.convertToHtml({ arrayBuffer });
+      // Devolvemos HTML y texto plano para búsqueda
+      const html = result.value || '';
+      const tmp = document.createElement('div'); tmp.innerHTML = html;
+      const text = (tmp.textContent || '').replace(/\s+/g,' ').trim();
+      return { html, text: text.slice(0, 300000) };
+    }catch(e){ console.warn('Error extrayendo DOCX:', e); return { html:'', text:'' }; }
+  }
+
+  /* ====== Persistencia ====== */
+  async function loadPersisted(){
+    await openDB();
+    const metaRaw = localStorage.getItem(META_KEY);
+    if (!metaRaw) return;
+    let metas=[]; try{ metas=JSON.parse(metaRaw)||[]; }catch{ metas=[]; }
+    metas.forEach(m=>documentos.push(m));
+    countDocs.textContent=documentos.length;
+    refreshUserList();
+    applyFilterAndRender();
+
+    // INTELIGENCIA: si hay documentos antiguos sin textContent y son PDF/DOCX, intentamos una extracción lazy
+    setTimeout(async ()=>{
+      let changed = false;
+      for (const d of documentos){
+        if (!d.textContent && (d.mime==='application/pdf' || /application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document/.test(d.mime))){
+          const blob = await idbGet(d.blobId);
+          if (blob){
+            if (d.mime==='application/pdf'){
+              d.textContent = await extraerTextoDePDF(blob);
+            } else {
+              const { text } = await extraerHtmlDeDocx(blob);
+              d.textContent = text;
+            }
+            changed = true;
+          }
+        }
+      }
+      if (changed){ persistMeta(); applyFilterAndRender(); }
+    }, 0);
+  }
+  function persistMeta(){ localStorage.setItem(META_KEY, JSON.stringify(documentos)); refreshUserList(); }
+
+  /* ====== Interacción mapa (selección de punto) ====== */
+  map.on('click', (e) => {
+    puntoTemporal = e.latlng;
+    if (pinSeleccion) map.removeLayer(pinSeleccion);
+    pinSeleccion = L.circleMarker(puntoTemporal, { radius: 6, color: '#2563eb' }).addTo(map).bindPopup('Ubicación seleccionada').openPopup();
+    setTimeout(()=>map.closePopup(), 1200);
+  });
+
+  /* ====== Modal ====== */
+  const mediaModal = document.getElementById('mediaModal');
+  const mediaTitle = document.getElementById('mediaTitle');
+  const mediaContainer = document.getElementById('mediaContainer');
+
+  function openMediaModal({type,title,src,mime,docxHtml}){
+    mediaTitle.textContent=title||'';
+    mediaContainer.innerHTML='';
+    let el;
+    if (type==='video'){ el=document.createElement('video'); el.controls=true; el.playsInline=true; el.src=src; el.type=mime||''; }
+    else if (type==='image'){ el=document.createElement('img'); el.src=src; el.alt=title||''; el.style.objectFit='contain'; }
+    else if (type==='pdf'){ el=document.createElement('embed'); el.type='application/pdf'; el.src=src; }
+    else if (type==='docx'){ el=document.createElement('div'); el.className='docx-html'; el.innerHTML = docxHtml||'<em>Documento vacío</em>'; }
+    else { el=document.createElement('iframe'); el.src=src; }
+    mediaContainer.appendChild(el);
+    mediaModal.classList.add('open');
+  }
+  function closeMediaModal(){ mediaModal.classList.remove('open'); mediaContainer.innerHTML=''; }
+
+  // Cierre modal
+  document.querySelectorAll('[data-close="#mediaModal"]').forEach(btn=>{
+    btn.addEventListener('click', closeMediaModal);
+  });
+  document.addEventListener('keydown', (e) => { if (e.key==='Escape'){ closeMediaModal(); } });
+  /* ====== Popup contenido y helpers de vista ====== */
+  function markerPopupContent(doc){
+    const tipoLabel = doc.tipo === 'imagen' ? 'Imagen' : doc.tipo === 'video' ? 'Video' : 'Documento';
+    const ubic = doc.lat && doc.lng ? `<div class="text-xs text-slate-500">(${doc.lat.toFixed(5)}, ${doc.lng.toFixed(5)})</div>` : '';
+    const kws = (doc.keywords||[]).filter(Boolean).join(', ');
+    const kwsHtml = kws ? `<div class="text-xs mt-1"><span class="text-slate-500">Etiquetas:</span> ${kws}</div>` : '';
+    const userHtml = doc.usuario ? `<div class="text-xs"><span class="text-slate-500">Autor:</span> ${doc.usuario}</div>` : '';
+    const btnText = (doc.tipo==='imagen')?'Ver imagen':(doc.tipo==='video')?'Ver video':(/pdf/.test(doc.mime))?'Ver PDF':(/wordprocessingml/.test(doc.mime))?'Ver DOCX':'Abrir';
+
+    return `
+      <div class="min-w-[220px]">
+        <div class="font-semibold">${doc.nombre||'Sin título'}</div>
+        ${ubic}
+        ${userHtml}
+        ${kwsHtml}
+        <div class="mt-2 flex gap-2">
+          <button class="px-3 py-1.5 rounded-md text-white bg-blue-600 hover:bg-blue-700" data-open-doc="${doc.id}">${btnText}</button>
+          <button class="px-3 py-1.5 rounded-md border hover:bg-slate-50" data-zoom-doc="${doc.id}">Centrar</button>
+        </div>
+      </div>
+    `;
+  }
+
+  async function blobToObjectURL(blob){ return URL.createObjectURL(blob); }
+  async function getDocObjectURL(doc){
+    const blob = await idbGet(doc.blobId);
+    if (!blob) return null;
+    return await blobToObjectURL(blob);
+  }
+
+  /* ====== Render de marcadores ====== */
+  function clearMarkers(){ markers.forEach(m=>map.removeLayer(m)); markers=[]; }
+
+  function makeIconFor(doc){
+    if (doc.tipo==='imagen') return ICON_IMAGE;
+    if (doc.tipo==='video')  return ICON_VIDEO;
+    return ICON_DOC;
+  }
+
+  function attachPopupHandlers(container){
+    container.querySelectorAll('[data-open-doc]').forEach(btn=>{
+      btn.addEventListener('click', async (e)=>{
+        const id = e.currentTarget.getAttribute('data-open-doc');
+        const doc = documentos.find(d=>d.id===id);
+        if (!doc) return;
+        let type='document';
+        if (doc.tipo==='imagen') type='image';
+        else if (doc.tipo==='video') type='video';
+        else if (/pdf/.test(doc.mime)) type='pdf';
+        else if (/wordprocessingml/.test(doc.mime)) type='docx';
+
+        if (type==='docx'){
+          openMediaModal({ type:'docx', title: doc.nombre, docxHtml: doc.docxHtml||'<em>Documento sin contenido</em>' });
+        } else {
+          const url = await getDocObjectURL(doc);
+          if (!url) return;
+          openMediaModal({ type:type, title: doc.nombre, src: url, mime: doc.mime });
+        }
+      });
+    });
+    container.querySelectorAll('[data-zoom-doc]').forEach(btn=>{
+      btn.addEventListener('click', (e)=>{
+        const id = e.currentTarget.getAttribute('data-zoom-doc');
+        const doc = documentos.find(d=>d.id===id);
+        if (!doc) return;
+        map.setView([doc.lat, doc.lng], Math.max(map.getZoom(), 10), { animate: true });
+      });
+    });
+  }
+
+  function renderMarkers(docs){
+    clearMarkers();
+    docs.forEach(doc=>{
+      const marker = L.marker([doc.lat, doc.lng], { icon: makeIconFor(doc) });
+      marker.addTo(map);
+      marker.bindPopup(markerPopupContent(doc), { autoPan: true });
+      marker.on('popupopen', (e)=> {
+        // Conectar los botones del popup una vez renderizado
+        const container = e.popup.getElement();
+        attachPopupHandlers(container);
+      });
+      markers.push(marker);
+    });
+  }
+
+  /* ====== Filtros ====== */
+  function overlap(a1,a2,b1,b2){ return Math.max(a1,b1) <= Math.min(a2,b2); }
+
+  function docMatchesTemporal(doc){
+    const u = filtroUnidad.value;
+    if (u==='era'){
+      if (typeof doc.eraIndex !== 'number') return false;
+      const d = parseInt(sliderDesde.value,10), h=parseInt(sliderHasta.value,10);
+      const mi = Math.min(d,h), ma = Math.max(d,h);
+      return doc.eraIndex>=mi && doc.eraIndex<=ma;
+    } else {
+      if (typeof doc.yStart !== 'number' || typeof doc.yEnd !== 'number') return false;
+      let range;
+      if (u==='anio'){
+        const d=parseInt(sliderDesde.value,10), h=parseInt(sliderHasta.value,10);
+        range = [Math.min(d,h), Math.max(d,h)];
+      } else if (u==='siglo'){
+        const toYears = (s)=> s<0 ? [s*100, (s+1)*100-1] : [(s-1)*100+1, s*100];
+        const d=parseInt(sliderDesde.value,10), h=parseInt(sliderHasta.value,10);
+        const [s1,e1]=toYears(Math.min(d,h)), [s2,e2]=toYears(Math.max(d,h));
+        range = [Math.min(s1,s2), Math.max(e1,e2)];
+      } else { // milenio
+        const toYearsM = (m)=> m<0 ? [m*1000, (m+1)*1000-1] : [(m-1)*1000+1, m*1000];
+        const d=parseInt(sliderDesde.value,10), h=parseInt(sliderHasta.value,10);
+        const [s1,e1]=toYearsM(Math.min(d,h)), [s2,e2]=toYearsM(Math.max(d,h));
+        range = [Math.min(s1,s2), Math.max(e1,e2)];
+      }
+      return overlap(doc.yStart, doc.yEnd, range[0], range[1]);
+    }
+  }
+
+  function applyFilterAndRender(){
+    const q = (searchInput.value||'').trim();
+    const u = (userInput.value||'').trim();
+    const t = filterTipo.value;
+
+    const filtered = documentos.filter(doc => matchesSearch(doc, q)
+                                          && matchesUser(doc, u)
+                                          && matchesTipo(doc, t)
+                                          && docMatchesTemporal(doc));
+    renderMarkers(filtered);
+    countDocs.textContent = filtered.length;
+  }
+
+  /* ====== Eventos de filtros ====== */
+  filtroUnidad.addEventListener('change', configurarSlidersPorUnidad);
+  sliderDesde.addEventListener('input', ()=>{
+    const u=filtroUnidad.value;
+    if (u==='anio') valorDesde.textContent = formatYearLabel(sliderDesde.value);
+    else if (u==='siglo') valorDesde.textContent = formatSigloLabel(sliderDesde.value);
+    else if (u==='milenio') valorDesde.textContent = formatMilenioLabel(sliderDesde.value);
+    else valorDesde.textContent = ERAS[sliderDesde.value].nombre;
+    applyFilterAndRender();
+  });
+  sliderHasta.addEventListener('input', ()=>{
+    const u=filtroUnidad.value;
+    if (u==='anio') valorHasta.textContent = formatYearLabel(sliderHasta.value);
+    else if (u==='siglo') valorHasta.textContent = formatSigloLabel(sliderHasta.value);
+    else if (u==='milenio') valorHasta.textContent = formatMilenioLabel(sliderHasta.value);
+    else valorHasta.textContent = ERAS[sliderHasta.value].nombre;
+    applyFilterAndRender();
+  });
+  searchInput.addEventListener('input', applyFilterAndRender);
+  userInput.addEventListener('input', applyFilterAndRender);
+  filterTipo.addEventListener('change', applyFilterAndRender);
+
+  document.getElementById('btnClearFilters').addEventListener('click', ()=>{
+    searchInput.value='';
+    userInput.value='';
+    filterTipo.value='todos';
+    configurarSlidersPorUnidad();
+    applyFilterAndRender();
+  });
+
+  /* ====== Switch entre "Año/Siglo/Milenio/Era" en formulario de subida ====== */
+  unidadTemporal.addEventListener('change', ()=>{
+    const u = unidadTemporal.value;
+    if (u==='era'){ grupoNumerico.classList.add('hidden'); grupoEra.classList.remove('hidden'); }
+    else { grupoEra.classList.add('hidden'); grupoNumerico.classList.remove('hidden'); }
+  });
+
+  /* ====== Drawer helpers ====== */
+  function openDrawer(el, useBackdrop=false){
+    el.classList.add('open'); document.body.classList.add('drawer-open');
+    if (useBackdrop){ document.body.classList.add('backdrop-on'); drawerBackdrop.style.display='block'; }
+  }
+  function closeDrawer(el){
+    el.classList.remove('open');
+    if (![drawerFilter,drawerData].some(d=>d.classList.contains('open'))) {
+      document.body.classList.remove('backdrop-on'); drawerBackdrop.style.display='none';
+    }
+    if (![drawerUpload,drawerFilter,drawerData].some(d=>d.classList.contains('open'))) {
+      document.body.classList.remove('drawer-open');
+    }
+  }
+
+  document.getElementById('btnUploadOpen').addEventListener('click', ()=>openDrawer(drawerUpload, false));
+  document.getElementById('btnFilterOpen').addEventListener('click', ()=>openDrawer(drawerFilter, true));
+  document.getElementById('btnDataOpen').addEventListener('click',   ()=>openDrawer(drawerData, true));
+  drawerBackdrop.addEventListener('click', ()=>{
+    [drawerFilter, drawerData].forEach(d=>closeDrawer(d));
+  });
+  document.querySelectorAll('[data-close]').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      const sel = btn.getAttribute('data-close');
+      const el = document.querySelector(sel);
+      if (el) closeDrawer(el);
+    });
+  });
+  document.addEventListener('keydown', (e)=>{
+    if (e.key==='Escape'){
+      [drawerUpload, drawerFilter, drawerData].forEach(d=>closeDrawer(d));
+      closeMediaModal();
+    }
+  });
+
+  /* ====== Subida de archivos ====== */
+  const fileInput = document.getElementById('fileInput');
+  const usuario = document.getElementById('usuario');
+  const keywords = document.getElementById('keywords');
+  const valorInicio = document.getElementById('valorInicio');
+  const valorFin = document.getElementById('valorFin');
+  const acdcInicio = document.getElementById('acdcInicio');
+  const acdcFin = document.getElementById('acdcFin');
+// Drag & Drop opcional
+const dropZone = document.getElementById('dropZone');
+if (dropZone){
+  const over = (e)=>{ e.preventDefault(); dropZone.classList.add('bg-slate-50'); };
+  const leave = ()=> dropZone.classList.remove('bg-slate-50');
+  dropZone.addEventListener('dragover', over);
+  dropZone.addEventListener('dragenter', over);
+  dropZone.addEventListener('dragleave', leave);
+  dropZone.addEventListener('drop', (e)=>{
+    e.preventDefault(); leave();
+    const dt = new DataTransfer();
+    const incoming = Array.from(e.dataTransfer.files||[]);
+    const current = Array.from(fileInput.files||[]);
+    [...current, ...incoming].forEach(f=>dt.items.add(f));
+    fileInput.files = dt.files;
+  });
+}
+
+  function resetUploadForm(){
+    // Importante: dejar el drawer abierto pero limpiar campos
+    fileInput.value = '';
+    usuario.value = '';
+    keywords.value = '';
+    unidadTemporal.value = 'anio';
+    grupoEra.classList.add('hidden');
+    grupoNumerico.classList.remove('hidden');
+    valorInicio.value = '';
+    valorFin.value = '';
+    acdcInicio.value = 'DC';
+    acdcFin.value = 'DC';
+    eraSelect.selectedIndex = 0;
+    // Limpiar selección en el mapa
+    if (pinSeleccion){ map.removeLayer(pinSeleccion); pinSeleccion=null; }
+    puntoTemporal = null;
+  }
+
+  async function procesarArchivo(file, commonMeta){
+    const id = 'doc_'+(crypto.randomUUID ? crypto.randomUUID() : (Date.now()+'_'+Math.random().toString(36).slice(2)));
+    const blobId = 'blob_'+id;
+    const mime = file.type || '';
+    const nombre = file.name;
+
+    // extraer texto si es PDF/DOCX
+    let textContent = '';
+    let docxHtml = '';
+    if (/pdf$/i.test(nombre) || mime==='application/pdf'){
+      try{ textContent = await extraerTextoDePDF(file); }catch{}
+    } else if (/\.docx$/i.test(nombre) || /wordprocessingml/.test(mime)){
+      try{
+        const { html, text } = await extraerHtmlDeDocx(file);
+        docxHtml = html; textContent = text;
+      }catch{}
+    }
+
+    const tipo = tipoDeArchivo(mime, nombre);
+
+    // Guardar blob
+    await idbPut(blobId, file);
+
+    const doc = {
+      id, blobId, nombre, mime, size: file.size,
+      lat: commonMeta.lat, lng: commonMeta.lng,
+      usuario: commonMeta.usuario || 'Anónimo',
+      keywords: commonMeta.keywords || [],
+      unidad: commonMeta.unidad,
+      eraId: commonMeta.eraId || null,
+      eraIndex: (typeof commonMeta.eraIndex==='number') ? commonMeta.eraIndex : null,
+      yStart: (typeof commonMeta.yStart==='number') ? commonMeta.yStart : null,
+      yEnd: (typeof commonMeta.yEnd==='number') ? commonMeta.yEnd : null,
+      tipo,
+      textContent,
+      docxHtml,
+      fechaSubida: new Date().toISOString()
+    };
+
+    documentos.push(doc);
+    persistMeta();
+    return doc;
+  }
+
+  document.getElementById('btnSubir').addEventListener('click', async ()=>{
+  const files = Array.from(fileInput.files||[]);
+  if (!files.length){ alert('Selecciona al menos un archivo.'); return; }
+
+  const autoGPS = document.getElementById('autoGPS')?.checked ?? false;
+  const gpsFallback = document.getElementById('gpsFallback')?.value ?? 'map';
+  const autoDate = document.getElementById('autoDate')?.checked ?? false;
+
+  if (!autoGPS && !puntoTemporal){
+    alert('Haz clic en el mapa para marcar la ubicación o activa "Usar la ubicación de cada archivo".');
+    return;
+  }
+
+  const user = (usuario.value||'').trim();
+  const kw = (keywords.value||'').split(',').map(s=>s.trim()).filter(Boolean);
+
+  const unidad = unidadTemporal.value;
+  let yStart=null, yEnd=null, eraId=null, eraIndex=null;
+  if (unidad==='era'){
+    eraIndex = eraSelect.selectedIndex;
+    eraId = eraSelect.value;
+  } else {
+    const ri = valorInicio.value ? parseInt(valorInicio.value,10) : NaN;
+    const rf = valorFin.value ? parseInt(valorFin.value,10) : NaN;
+    if (!isNaN(ri)){
+      const [s,e] = rangoEnAnios(unidad, ri, acdcInicio.value, isNaN(rf)?ri:rf, isNaN(rf)?acdcInicio.value:acdcFin.value) || [null,null];
+      yStart = s; yEnd = e;
+    }
+  }
+
+  const baseMeta = {
+    lat: puntoTemporal?.lat ?? null,
+    lng: puntoTemporal?.lng ?? null,
+    usuario: user || 'Anónimo',
+    keywords: kw,
+    unidad,
+    eraId, eraIndex, yStart, yEnd
+  };
+
+  const skipped = [];
+  let processed = 0;
+
+  const toast = document.createElement('div');
+  toast.className='fixed top-20 right-4 z-[700] bg-slate-900 text-white px-4 py-2 rounded-lg shadow text-sm';
+  toast.textContent=`Analizando 0/${files.length}…`;
+  document.body.appendChild(toast);
+
+  for (const f of files){
+    let meta = { ...baseMeta };
+
+    if (autoGPS){
+      const { lat, lng, fecha } = await extraerGeoYFechaArchivo(f);
+
+      if (lat!=null && lng!=null){
+        meta.lat = lat; meta.lng = lng;
+      } else if (gpsFallback === 'map'){
+        if (meta.lat==null || meta.lng==null){
+          skipped.push(f.name);
+          continue;
+        }
+      } else if (gpsFallback === 'skip'){
+        skipped.push(f.name);
+        continue;
+      }
+
+      if (autoDate && fecha instanceof Date && !isNaN(+fecha)){
+        meta.unidad = 'anio';
+        meta.eraId = null; meta.eraIndex = null;
+        meta.yStart = fecha.getFullYear();
+        meta.yEnd   = fecha.getFullYear();
+      }
+    } else {
+      if (meta.lat==null || meta.lng==null){
+        skipped.push(f.name);
+        continue;
+      }
+    }
+
+    await procesarArchivo(f, meta);
+    processed++;
+    toast.textContent = `Subiendo ${processed}/${files.length}…`;
+  }
+
+  countDocs.textContent = documentos.length;
+  refreshUserList();
+  applyFilterAndRender();
+  resetUploadForm();
+
+  toast.textContent = skipped.length
+    ? `Completado: ${processed} subidos, ${skipped.length} sin GPS omitidos.`
+    : `¡Completado! ${processed} archivos subidos.`;
+  setTimeout(()=>toast.remove(), 2200);
+
+  if (skipped.length){ console.warn('Omitidos por falta de ubicación:', skipped); }
+});
+
+
+  /* ====== Exportar / Importar ====== */
+    /* ====== Borrar todo ====== */
+  async function idbClearAll(){
+    // Si hay conexión abierta, vaciamos el objectStore; si no, abrimos y vaciamos.
+    async function clearWithConnection(){
+      return new Promise((res, rej) => {
+        try{
+          const tx = db.transaction(STORE, 'readwrite');
+          const req = tx.objectStore(STORE).clear();
+          tx.oncomplete = ()=>res();
+          tx.onerror = ()=>rej(tx.error);
+          req.onerror = ()=>rej(req.error);
+        }catch(err){ rej(err); }
+      });
+    }
+
+    if (!db){
+      await openDB();
+    }
+    try{
+      await clearWithConnection();
+    }catch{
+      // fallback: intentar borrar toda la base y recrearla
+      try{
+        db && db.close();
+      }catch{}
+      await new Promise((res)=> {
+        const delReq = indexedDB.deleteDatabase(DB_NAME);
+        delReq.onsuccess = delReq.onerror = delReq.onblocked = ()=>res();
+      });
+      await openDB(); // reabrimos una nueva vacía
+    }
+  }
+
+  async function clearAllDataUI(){
+    // Vaciar estructuras en memoria y UI
+    documentos.length = 0;
+    persistMeta(); // guardará [] en localStorage
+    // por si quieres eliminar la clave por completo:
+    localStorage.removeItem(META_KEY);
+
+    // Limpiar IndexedDB
+    await idbClearAll();
+
+    // Limpiar marcadores y contador
+    clearMarkers && clearMarkers();
+    countDocs.textContent = '0';
+    refreshUserList && refreshUserList();
+    applyFilterAndRender && applyFilterAndRender();
+
+    // Quitar selección/pin del mapa si existiese
+    if (pinSeleccion){ map.removeLayer(pinSeleccion); pinSeleccion = null; }
+    puntoTemporal = null;
+
+    // Cerrar modal si estuviese abierto
+    const mediaModal = document.getElementById('mediaModal');
+    mediaModal && mediaModal.classList.remove('open');
+
+    // Aviso
+    const toast = document.createElement('div');
+    toast.className='fixed top-20 right-4 z-[700] bg-slate-900 text-white px-4 py-2 rounded-lg shadow text-sm';
+    toast.textContent='Todos los datos han sido eliminados.';
+    document.body.appendChild(toast);
+    setTimeout(()=>toast.remove(), 2200);
+  }
+
+  // Botón "Eliminar todo"
+  (function attachDeleteAll(){
+    const btn = document.getElementById('btnDeleteAll');
+    const input = document.getElementById('confirmDeleteAll');
+    if (!btn || !input) return;
+
+    btn.addEventListener('click', async ()=>{
+      const v = (input.value||'').trim();
+      if (v !== 'BORRAR'){
+        alert('Para confirmar, escribe exactamente: BORRAR');
+        return;
+      }
+      // Segunda confirmación de seguridad
+      if (!confirm('Esta acción borrará TODOS los datos guardados en este navegador. ¿Quieres continuar?')) return;
+
+      try{
+        await clearAllDataUI();
+      }catch(e){
+        console.error(e);
+        alert('No se pudo eliminar todo. Revisa la consola del navegador.');
+      }finally{
+        // Limpiar campo de confirmación
+        input.value = '';
+      }
+    });
+  })();
+
+  async function blobToBase64(blob){
+    const arr = await blob.arrayBuffer();
+    let binary = '';
+    const bytes = new Uint8Array(arr);
+    for (let i=0; i<bytes.length; i++){ binary += String.fromCharCode(bytes[i]); }
+    return btoa(binary);
+  }
+  async function base64ToBlob(b64, mime){
+    const binary = atob(b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i=0;i<len;i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mime||'' });
+  }
+
+  document.getElementById('btnExport').addEventListener('click', async ()=>{
+    const payload = { version:'2', meta: [], blobs:{} };
+    for (const d of documentos){
+      payload.meta.push(d);
+      const blob = await idbGet(d.blobId);
+      if (blob){
+        payload.blobs[d.blobId] = { mime: blob.type||d.mime||'', b64: await blobToBase64(blob) };
+      }
+    }
+    const out = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+    const url = URL.createObjectURL(out);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mapa_historico_export_${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('btnImport').addEventListener('click', async ()=>{
+    const input = document.getElementById('fileImport');
+    const f = input.files && input.files[0];
+    if (!f){ alert('Selecciona un archivo JSON exportado.'); return; }
+    try{
+      const text = await f.text();
+      const data = JSON.parse(text);
+      if (!data || !Array.isArray(data.meta)) throw new Error('Formato no reconocido');
+      // Sobrescribir completamente
+      documentos.length = 0;
+      for (const m of data.meta){
+        documentos.push(m);
+      }
+      persistMeta();
+
+      // Restaurar blobs
+      if (data.blobs){
+        for (const [blobId, info] of Object.entries(data.blobs)){
+          const blob = await base64ToBlob(info.b64, info.mime);
+          await idbPut(blobId, blob);
+        }
+      }
+
+      refreshUserList();
+      applyFilterAndRender();
+      countDocs.textContent = documentos.length;
+
+      alert('Importación completada.');
+    }catch(e){
+      console.error(e);
+      alert('No se pudo importar el archivo.');
+    }
+  });
+
+  /* ====== Inicialización ====== */
+  configurarSlidersPorUnidad();
+  loadPersisted();
+});
+</script>
+</body>
+</html>
